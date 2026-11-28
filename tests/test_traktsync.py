@@ -126,7 +126,7 @@ class _DownloadHistoryOper:
         }
 
 
-def _load_plugin_module_with_stubs():
+def _load_plugin_module_with_stubs(version="v2"):
     _install_module("requests")
     _install_module("pytz", timezone=lambda value: value)
     _install_module("apscheduler")
@@ -161,6 +161,7 @@ def _load_plugin_module_with_stubs():
         "app.schemas.types",
         MediaType=_MediaType,
         ChainEventType=_ChainEventType,
+        MediaSource=type("MediaSource", (str,), {"TMDB": "tmdb"}),
     )
     _install_module(
         "app.schemas.event",
@@ -184,17 +185,29 @@ def _load_plugin_module_with_stubs():
     _install_module("app.log", logger=_Logger())
     _install_module("app.plugins", _PluginBase=_Dummy)
 
-    plugin_path = Path(__file__).parents[1] / "plugins.v2" / "traktsync" / "__init__.py"
+    _install_module("app.sdk")
+    _install_module("app.sdk.config", settings=settings)
+    _install_module("app.sdk.events", Event=_Dummy, eventmanager=_EventManager())
+    _install_module("app.sdk.logging", logger=_Logger())
+    _install_module("app.sdk.media", MetaInfo=_MetaInfo, resolve_media_identity=Mock())
+    _install_module("app.sdk.plugin", _PluginBase=_Dummy)
+    _install_module(
+        "app.sdk.queries",
+        DownloadHistoryFilter=_Dummy, QueryPageRequest=_Dummy,
+        get_subscription=Mock(), list_download_history=Mock(), list_subscriptions=Mock(),
+    )
+
+    plugin_path = Path(__file__).parents[1] / f"plugins.{version}" / "traktsync" / "__init__.py"
     spec = importlib.util.spec_from_file_location("traktsync_plugin_under_test", plugin_path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
-def _load_plugin_module():
+def _load_plugin_module(version="v2"):
     original_modules = sys.modules.copy()
     try:
-        return _load_plugin_module_with_stubs()
+        return _load_plugin_module_with_stubs(version)
     finally:
         added_modules = set(sys.modules) - set(original_modules)
         for name in added_modules:
