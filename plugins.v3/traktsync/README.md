@@ -2,7 +2,7 @@
 
 TraktSync 将单一管理员 Trakt 账户的 Watchlist 和已选择的个人列表作为 MoviePilot 订阅来源，并提供榜单、个人数据、播出日历及安全写入 MCP 工具。
 
-当前 V3 版本为 `1.1.0`。管理员可以通过 MCP 修改 Trakt Watchlist、创建个人列表，以及添加或移除列表条目。
+当前 V3 版本为 `1.2.0`。管理员可以通过 MCP 修改 Trakt Watchlist、创建个人列表，以及添加或移除列表条目。
 
 V3 实现通过 `media_source` 与 `media_id` 传递 MoviePilot 媒体身份；旧版同步历史会在插件初始化时幂等迁移，无法确认来源的记录会保留不变。
 
@@ -109,3 +109,8 @@ V3 实现通过 `media_source` 与 `media_id` 传递 MoviePilot 媒体身份；�
 - `reply_trakt_comment`：回复现有顶层评论，不能回复一条回复。
 
 发布与回复使用已授权的管理员 OAuth 账户，遵循 MoviePilot MCP 写权限。发布前让用户确认对象和原文；两种写操作均支持 `spoiler`。主评论不转发至外部社交平台。超时或无法确认发布结果时先到 Trakt 核对，不要直接重试。
+
+### Trakt 评分
+
+- `set_trakt_rating`：为单部电影、剧集、季或单集设置或修改评分。传 `media_type`（`movie`、`show`、`season` 或 `episode`）、对应的 `trakt_id`（不是 TMDB ID）和 1–10 的整数 `rating`。
+- 仅在用户明确指定对象和分数时调用。用已配置的管理员 OAuth 账户写入；不会发表评论。返回无法确认时，先到 Trakt 查看评分，不要自动重试。

@@ -635,12 +635,50 @@ class ReplyTraktCommentTool(_TraktCommentTool):
         return await self._comment_call("reply_trakt_comment", comment_id, comment, spoiler)
 
 
+class SetTraktRatingInput(BaseModel):
+    media_type: Literal["movie", "show", "season", "episode"] = Field(
+        ..., description="Type of media to rate",
+    )
+    trakt_id: int = Field(..., strict=True, ge=1, lt=2**63, description="Trakt ID, not a TMDB ID")
+    rating: int = Field(..., strict=True, ge=1, le=10, description="Integer score from 1 to 10")
+
+
+class SetTraktRatingTool(MoviePilotTool):
+    name: str = "set_trakt_rating"
+    tags: list[str] = [ToolTag.Write, ToolTag.Admin, ToolTag.Media]
+    description: str = (
+        "Set or change the configured administrator's Trakt rating for one movie, show, season, or episode. "
+        "Only call when the user explicitly requests the exact item and score. "
+        "Do not automatically retry an uncertain write. Does not post a comment."
+    )
+    args_schema: Type[BaseModel] = SetTraktRatingInput
+    require_admin: bool = True
+    _plugin: Any = None
+
+    def __init__(self, session_id: str, user_id: str, plugin_instance=None):
+        super().__init__(session_id=session_id, user_id=user_id)
+        self._plugin = plugin_instance
+
+    async def run(self, media_type: str, trakt_id: int, rating: int, **kwargs) -> str:
+        if not self._plugin:
+            return _tool_failure("plugin_unavailable", "TraktSync 插件实例未初始化")
+        if not await self.is_admin_user():
+            return _tool_failure("admin_required", "只有管理员可以设置 Trakt 评分")
+        try:
+            result = await self.run_blocking(
+                "plugin", self._plugin.set_trakt_rating, media_type, trakt_id, rating,
+            )
+        except Exception:
+            return _tool_failure("write_unconfirmed", "无法确认评分是否已保存，先到 Trakt 核对")
+        return _json_output(result)
+
+
 class TraktSync(_PluginBase):
     plugin_name = "Trakt Watchlist Sync"
     plugin_desc = "同步 Trakt Watchlist 和自定义列表，并提供 Trakt MCP 查询与安全写入"
     plugin_icon = "https://raw.githubusercontent.com/cyt-666/MoviePilot-Plugins/main/icons/trakt.png"
     plugin_author = "cyt-666"
-    plugin_version = "1.1.0"
+    plugin_version = "1.2.0"
     author_url = "https://github.com/cyt-666/MoviePilot-Plugins"
     plugin_config_prefix = "traktsync_"
     plugin_order = 3
@@ -1732,11 +1770,11 @@ class TraktSync(_PluginBase):
             def __init__(tool_self, session_id, user_id):
                 super().__init__(session_id, user_id, plugin_instance=plugin_ref)
 
-        def bind_comment_tool(tool_class):
-            class BoundCommentTool(tool_class):
+        def bind_trakt_tool(tool_class):
+            class BoundTraktTool(tool_class):
                 def __init__(tool_self, session_id, user_id):
                     super().__init__(session_id, user_id, plugin_instance=plugin_ref)
-            return BoundCommentTool
+            return BoundTraktTool
 
         return [
             BoundListsTool,
@@ -1745,9 +1783,10 @@ class TraktSync(_PluginBase):
             BoundCalendarTool,
             BoundWatchlistWriteTool,
             BoundCustomListsWriteTool,
-            bind_comment_tool(GetTraktCommentTool),
-            bind_comment_tool(PostTraktCommentTool),
-            bind_comment_tool(ReplyTraktCommentTool),
+            bind_trakt_tool(GetTraktCommentTool),
+            bind_trakt_tool(PostTraktCommentTool),
+            bind_trakt_tool(ReplyTraktCommentTool),
+            bind_trakt_tool(SetTraktRatingTool),
         ]
 
     def refresh_calendar_page(
@@ -2112,7 +2151,7 @@ class TraktSync(_PluginBase):
             if request_method == "GET":
                 return requests.get(url, **kwargs)
             kwargs["json"] = json_body
-            if path == "/comments" or path.startswith("/comments/"):
+            if path in ("/comments", "/sync/ratings") or path.startswith("/comments/"):
                 kwargs["allow_redirects"] = False
             return requests.post(url, **kwargs)
 
@@ -4236,6 +4275,64 @@ class TraktSync(_PluginBase):
         except ValueError as exc:
             return self._failure_payload("invalid_parameters", str(exc))
         return self._publish_trakt_comment(f"/comments/{target}/replies", body)
+
+    def set_trakt_rating(self, media_type: str, trakt_id: int, rating: int) -> Dict[str, Any]:
+        if media_type not in ("movie", "show", "season", "episode"):
+            return self._failure_payload("invalid_parameters", "只支持电影、剧集、季和单集")
+        if type(trakt_id) is not int or not 0 < trakt_id < 2**63:
+            return self._failure_payload("invalid_parameters", "请输入正整数 Trakt ID")
+        if type(rating) is not int or not 1 <= rating <= 10:
+            return self._failure_payload("invalid_parameters", "评分必须是 1 到 10 的整数")
+
+        resource = f"{media_type}s"
+        item = {"ids": {"trakt": trakt_id}, "rating": rating}
+
+        def uncertain(status_code=None):
+            return self._failure_payload(
+                "write_unconfirmed", "无法确认评分是否已保存，先到 Trakt 核对",
+                status_code=status_code,
+            )
+
+        with _write_lock:
+            try:
+                self._confirmed_write_account()
+            except TraktRequestError as exc:
+                return self._failure_payload(
+                    "oauth_required", "无法确认配置的 Trakt 账户；没有提交评分",
+                    status_code=exc.status_code,
+                )
+            try:
+                response = self._trakt_request(
+                    "/sync/ratings", method="POST", json_body={resource: [item]}, requires_auth=True,
+                )
+            except TraktRequestError as exc:
+                if exc.status_code is None or exc.status_code >= 500:
+                    return uncertain(exc.status_code)
+                code, message = self._write_error(exc.status_code)
+                return self._failure_payload(code, message, status_code=exc.status_code)
+
+        status = response.get("status_code")
+        data = response.get("data")
+        if status != 201 or not isinstance(data, dict):
+            return uncertain(status)
+        added, not_found = data.get("added"), data.get("not_found")
+        if not isinstance(added, dict) or not isinstance(not_found, dict):
+            return uncertain(status)
+        misses = not_found.get(resource)
+        if misses is None:
+            misses = []
+        if not isinstance(misses, list):
+            return uncertain(status)
+        count = added.get(resource)
+        if misses and type(count) is int and count == 0:
+            return self._failure_payload("not_found", "Trakt 上未找到这个评分对象", status_code=status)
+        if misses or type(count) is not int or count != 1:
+            return uncertain(status)
+        return {
+            "success": True,
+            "meta": {"status_code": status},
+            "data": {"media_type": media_type, "trakt_id": trakt_id, "rating": rating},
+        }
 
     def manage_trakt_watchlist(
         self,
