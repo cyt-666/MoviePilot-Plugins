@@ -29,7 +29,6 @@ from app.sdk.plugin import _PluginBase
 from app.sdk.queries import (
     DownloadHistoryFilter,
     QueryPageRequest,
-    get_subscription,
     list_download_history,
     list_subscriptions,
 )
@@ -678,7 +677,7 @@ class TraktSync(_PluginBase):
     plugin_desc = "同步 Trakt Watchlist 和自定义列表，并提供 Trakt MCP 查询与安全写入"
     plugin_icon = "https://raw.githubusercontent.com/cyt-666/MoviePilot-Plugins/main/icons/trakt.png"
     plugin_author = "cyt-666"
-    plugin_version = "1.2.0"
+    plugin_version = "1.2.1"
     author_url = "https://github.com/cyt-666/MoviePilot-Plugins"
     plugin_config_prefix = "traktsync_"
     plugin_order = 3
@@ -5025,7 +5024,7 @@ class TraktSync(_PluginBase):
             if not mediainfo:
                 logger.error(f"Trakt 同步媒体识别失败：{stable_key}")
                 return False
-            library_exists, no_exists = self.downloadchain.get_no_exists_info(
+            library_exists, _ = self.downloadchain.get_no_exists_info(
                 meta=meta,
                 mediainfo=mediainfo,
             )
@@ -5041,15 +5040,7 @@ class TraktSync(_PluginBase):
                 if not sub_id:
                     logger.error(f"Trakt 添加订阅失败：{stable_key}，{message or '未知原因'}")
                     return False
-                subscribe = get_subscription(sub_id)
-                if subscribe:
-                    self.subscribechain.finish_subscribe_or_not(
-                        subscribe=subscribe,
-                        meta=meta,
-                        mediainfo=mediainfo,
-                        downloads=[],
-                        lefts=no_exists,
-                    )
+                # 宿主保存订阅后会安排自动搜索，并在原生流程中核对完成状态。
                 action = "subscribe"
                 media_title = (
                     getattr(mediainfo, "title_year", None)

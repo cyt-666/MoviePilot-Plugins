@@ -7,6 +7,7 @@ import threading
 import time
 import types
 import unittest
+from collections import namedtuple
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -194,7 +195,8 @@ def _load_plugin_module_with_stubs(version="v2"):
     _install_module(
         "app.sdk.queries",
         DownloadHistoryFilter=_Dummy, QueryPageRequest=_Dummy,
-        get_subscription=Mock(), list_download_history=Mock(), list_subscriptions=Mock(),
+        get_subscription=namedtuple("SubscriptionSnapshot", ["id"]),
+        list_download_history=Mock(), list_subscriptions=Mock(),
     )
 
     plugin_path = Path(__file__).parents[1] / f"plugins.{version}" / "traktsync" / "__init__.py"
@@ -338,6 +340,60 @@ def _calendar_movie_item(
             "ids": {"trakt": trakt_id, "tmdb": tmdb_id, "imdb": "tt303"},
         },
     }
+
+
+class TraktSyncV3SubscriptionTest(unittest.TestCase):
+    def setUp(self):
+        module = _load_plugin_module("v3")
+        module.resolve_media_identity.return_value = (types.SimpleNamespace(value="tmdb"), "202")
+        self.plugin = module.TraktSync()
+        self.store = _Store().attach(self.plugin)
+        self.plugin._media_type = "show"
+        self.plugin._get_account = Mock(return_value=({"uuid": "account"}, {}))
+        self.plugin._get_last_activities = Mock(
+            return_value={"watchlist": {"updated_at": "2026-01-01T00:00:00Z"}}
+        )
+        self.plugin._fetch_all_pages = Mock(return_value=[_show_item()])
+        self.plugin.chain = Mock()
+        self.plugin.chain.recognize_media.return_value = _MediaInfo(202, "Show", _MediaType.TV)
+        self.plugin.downloadchain = Mock()
+        self.plugin.downloadchain.get_no_exists_info.return_value = (False, {})
+        self.plugin.subscribechain = Mock()
+        self.plugin.subscribechain.exists.return_value = False
+        self.plugin.subscribechain.add.return_value = (42, "")
+        # The core completion path expects an internal snapshot, unlike the SDK query result.
+        self.plugin.subscribechain.finish_subscribe_or_not.side_effect = (
+            lambda subscribe, **kwargs: subscribe.to_dict()
+        )
+
+    def sync_show(self, force=False):
+        self.plugin.sync_sources(force=force)
+        return self.store.data[self.plugin._sync_state_key]["sources"]["watchlist:show"]
+
+    def test_created_show_stays_processed_after_host_completion(self):
+        state = self.sync_show()
+        self.assertEqual(["show:2"], state["processed"])
+        self.assertEqual([], state["pending"])
+        self.assertEqual(1, state["last_result"]["succeeded"])
+        self.assertEqual(["subscribe"], [entry["action"] for entry in self.store.data["history"].values()])
+        self.plugin.subscribechain.finish_subscribe_or_not.assert_not_called()
+
+        # A completed subscription no longer exists when the same watchlist is fetched again.
+        self.assertEqual(0, self.sync_show(force=True)["last_result"]["checked"])
+        self.plugin.subscribechain.add.assert_called_once()
+
+    def test_failed_add_retries_with_unchanged_watchlist(self):
+        self.plugin.subscribechain.add.side_effect = [(None, "failed"), (42, "")]
+        state = self.sync_show()
+        self.assertEqual([], state["processed"])
+        self.assertEqual(["show:2"], state["pending"])
+        self.assertEqual(["show:2"], self.sync_show()["processed"])
+        self.assertEqual(2, self.plugin.subscribechain.add.call_count)
+
+    def test_existing_show_is_processed_without_add(self):
+        self.plugin.subscribechain.exists.return_value = True
+        self.assertEqual(["show:2"], self.sync_show()["processed"])
+        self.plugin.subscribechain.add.assert_not_called()
 
 
 class TraktSyncTest(unittest.TestCase):
