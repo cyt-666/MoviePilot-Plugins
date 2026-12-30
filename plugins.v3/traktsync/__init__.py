@@ -4,6 +4,7 @@ import json
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from copy import copy
 from pathlib import Path
 from threading import Lock, Thread
 from typing import Any, Dict, List, Literal, Optional, Tuple, Type
@@ -24,12 +25,13 @@ from app.chain.subscribe import SubscribeChain
 from app.sdk.config import settings
 from app.sdk.events import Event, eventmanager
 from app.sdk.logging import logger
-from app.sdk.media import MetaInfo, resolve_media_identity
+from app.sdk.media import MetaInfo, build_media_key, resolve_media_identity
 from app.sdk.plugin import _PluginBase
 from app.sdk.queries import (
     DownloadHistoryFilter,
     QueryPageRequest,
     list_download_history,
+    list_subscription_history,
     list_subscriptions,
 )
 from app.schemas.event import DiscoverMediaSource, DiscoverSourceEventData
@@ -677,7 +679,7 @@ class TraktSync(_PluginBase):
     plugin_desc = "同步 Trakt Watchlist 和自定义列表，并提供 Trakt MCP 查询与安全写入"
     plugin_icon = "https://raw.githubusercontent.com/cyt-666/MoviePilot-Plugins/main/icons/trakt.png"
     plugin_author = "cyt-666"
-    plugin_version = "1.2.1"
+    plugin_version = "1.2.2"
     author_url = "https://github.com/cyt-666/MoviePilot-Plugins"
     plugin_config_prefix = "traktsync_"
     plugin_order = 3
@@ -4997,11 +4999,24 @@ class TraktSync(_PluginBase):
     def _subscription_exists(self, mediainfo, meta) -> bool:
         return bool(self.subscribechain.exists(mediainfo=mediainfo, meta=meta))
 
+    @staticmethod
+    def _season_completed(media_source, media_id, season: int) -> bool:
+        return list_subscription_history(
+            filters={
+                "media_source": media_source,
+                "media_id": media_id,
+                "media_types": (MediaType.TV,),
+                "season": season,
+            },
+            page=QueryPageRequest(page=1, count=1),
+        ).total > 0
+
     def _process_subscription_item(
         self,
         raw_item: dict,
         source: str,
         stable_key: str,
+        progress: dict,
     ) -> bool:
         item = self._normalize_item(raw_item)
         item_type = item.get("type")
@@ -5024,35 +5039,64 @@ class TraktSync(_PluginBase):
             if not mediainfo:
                 logger.error(f"Trakt 同步媒体识别失败：{stable_key}")
                 return False
-            library_exists, _ = self.downloadchain.get_no_exists_info(
+            library_exists, missing = self.downloadchain.get_no_exists_info(
                 meta=meta,
                 mediainfo=mediainfo,
             )
-            if library_exists or self._subscription_exists(mediainfo, meta):
-                action = "exist"
-            else:
-                sub_id, message = self.add_subscribe_season(
-                    mediainfo,
-                    meta,
-                    "trakt",
-                    "Trakt Sync",
-                )
-                if not sub_id:
-                    logger.error(f"Trakt 添加订阅失败：{stable_key}，{message or '未知原因'}")
+            if library_exists:
+                self._record_sync_history(source, stable_key, mediainfo, "exist")
+                return True
+
+            seasons: List[Optional[int]] = [None]
+            if item_type == "show":
+                media_source, media_id = resolve_media_identity(media=mediainfo)
+                missing_seasons = missing.get(build_media_key(media_source, media_id))
+                if not missing_seasons:
+                    logger.warning(f"Trakt 未取得缺失季信息，等待重试：{stable_key}")
                     return False
+                seasons = sorted(missing_seasons)
+                if "remaining" in progress:
+                    seasons = [season for season in seasons if season in progress["remaining"]]
+                elif progress.get("backfill"):
+                    # 旧版整剧新增只处理了第一季。补查时也保留宿主已完成的其他季。
+                    seasons = [
+                        season for season in seasons
+                        if season != 1 and not self._season_completed(media_source, media_id, season)
+                    ]
+
+            action = "exist"
+            failed_seasons = []
+            for season in seasons:
+                target = copy(meta)
+                target.begin_season = season
+                label = f"{stable_key} S{season:02d}" if season is not None else stable_key
+                try:
+                    if self._subscription_exists(mediainfo, target):
+                        continue
+                    sub_id, message = self.add_subscribe_season(
+                        mediainfo, target, "trakt", "Trakt Sync",
+                    )
+                except Exception as exc:
+                    logger.error(f"Trakt 同步订阅失败：{label} - {exc}")
+                    failed_seasons.append(season)
+                    continue
+                if not sub_id:
+                    logger.error(f"Trakt 添加订阅失败：{label}，{message or '未知原因'}")
+                    failed_seasons.append(season)
+                    continue
                 # 宿主保存订阅后会安排自动搜索，并在原生流程中核对完成状态。
                 action = "subscribe"
-                media_title = (
-                    getattr(mediainfo, "title_year", None)
-                    or getattr(mediainfo, "title", None)
-                    or stable_key
-                )
+                media_title = getattr(mediainfo, "title_year", None) or title
                 logger.info(
                     f"Trakt 新增 MoviePilot 订阅：来源={source}，"
-                    f"媒体={media_title}，标识={stable_key}"
+                    f"媒体={media_title}，标识={label}"
                 )
-            self._record_sync_history(source, stable_key, mediainfo, action)
-            return True
+            if item_type == "show":
+                # 重试时只处理仍缺失的失败季，避免重建已经完成的订阅。
+                progress["remaining"] = failed_seasons
+            if not failed_seasons or action == "subscribe":
+                self._record_sync_history(source, stable_key, mediainfo, action)
+            return not failed_seasons
         except Exception as exc:
             logger.error(f"Trakt 同步条目处理失败：{stable_key} - {exc}")
             return False
@@ -5082,6 +5126,9 @@ class TraktSync(_PluginBase):
                     current_signatures[stable_key] = signature
 
         original_processed = set(previous_state.get("processed") or [])
+        # 部分季成功时也会写历史，不能用该记录把仍在重试的整剧迁移为成功。
+        if previous_state.get("season_sync"):
+            bootstrap_signatures = None
         migrated = {
             stable_key
             for stable_key, signature in current_signatures.items()
@@ -5090,21 +5137,42 @@ class TraktSync(_PluginBase):
         previous_processed = original_processed.union(migrated)
         current_keys = set(current)
         retained = previous_processed.intersection(current_keys)
-        # force 只强制刷新远程来源；已成功处理的条目仍保持幂等。
+        # 每个来源只在升级后首次成功拉取时补查仍在列表且有新增记录的旧整剧。
+        backfill = set()
+        if not previous_state.get("season_sync") and original_processed and source != "watchlist:movie":
+            added = {
+                history.get("source_key")
+                for history in (self.get_data("history") or {}).values()
+                if isinstance(history, dict) and history.get("action") == "subscribe"
+            }
+            backfill = {
+                key for key in original_processed & current_keys
+                if key.startswith("show:") and f"{source}:{key}" in added
+            }
+            retained -= backfill
+
         candidates = current_keys.difference(retained)
         succeeded = set()
         failed = set()
+        pending_seasons = {}
         for stable_key in sorted(candidates):
-            if self._process_subscription_item(current[stable_key], source, stable_key):
+            progress = dict(previous_state.get("pending_seasons", {}).get(stable_key, {}))
+            if stable_key in backfill:
+                progress["backfill"] = True
+            if self._process_subscription_item(current[stable_key], source, stable_key, progress):
                 succeeded.add(stable_key)
             else:
                 failed.add(stable_key)
+                if progress:
+                    pending_seasons[stable_key] = progress
 
         processed = retained.union(succeeded)
         state = {
             "activity_at": activity_at,
             "processed": sorted(processed),
             "pending": sorted(failed),
+            "season_sync": True,
+            "pending_seasons": pending_seasons,
             "last_sync_at": self._now_iso(),
             "last_result": {
                 "current": len(current_keys),

@@ -190,11 +190,15 @@ def _load_plugin_module_with_stubs(version="v2"):
     _install_module("app.sdk.config", settings=settings)
     _install_module("app.sdk.events", Event=_Dummy, eventmanager=_EventManager())
     _install_module("app.sdk.logging", logger=_Logger())
-    _install_module("app.sdk.media", MetaInfo=_MetaInfo, resolve_media_identity=Mock())
+    _install_module(
+        "app.sdk.media", MetaInfo=_MetaInfo, resolve_media_identity=Mock(),
+        build_media_key=lambda source, media_id: f"{source.value}:{media_id}",
+    )
     _install_module("app.sdk.plugin", _PluginBase=_Dummy)
     _install_module(
         "app.sdk.queries",
         DownloadHistoryFilter=_Dummy, QueryPageRequest=_Dummy,
+        list_subscription_history=Mock(return_value=_Dummy(total=0)),
         get_subscription=namedtuple("SubscriptionSnapshot", ["id"]),
         list_download_history=Mock(), list_subscriptions=Mock(),
     )
@@ -344,7 +348,7 @@ def _calendar_movie_item(
 
 class TraktSyncV3SubscriptionTest(unittest.TestCase):
     def setUp(self):
-        module = _load_plugin_module("v3")
+        module = self.module = _load_plugin_module("v3")
         module.resolve_media_identity.return_value = (types.SimpleNamespace(value="tmdb"), "202")
         self.plugin = module.TraktSync()
         self.store = _Store().attach(self.plugin)
@@ -357,7 +361,7 @@ class TraktSyncV3SubscriptionTest(unittest.TestCase):
         self.plugin.chain = Mock()
         self.plugin.chain.recognize_media.return_value = _MediaInfo(202, "Show", _MediaType.TV)
         self.plugin.downloadchain = Mock()
-        self.plugin.downloadchain.get_no_exists_info.return_value = (False, {})
+        self.missing(1)
         self.plugin.subscribechain = Mock()
         self.plugin.subscribechain.exists.return_value = False
         self.plugin.subscribechain.add.return_value = (42, "")
@@ -365,6 +369,14 @@ class TraktSyncV3SubscriptionTest(unittest.TestCase):
         self.plugin.subscribechain.finish_subscribe_or_not.side_effect = (
             lambda subscribe, **kwargs: subscribe.to_dict()
         )
+
+    def missing(self, *seasons):
+        self.plugin.downloadchain.get_no_exists_info.return_value = (
+            False, {"tmdb:202": {season: _Dummy(episodes=[]) for season in seasons}},
+        )
+
+    def added_seasons(self):
+        return [call.kwargs["season"] for call in self.plugin.subscribechain.add.call_args_list]
 
     def sync_show(self, force=False):
         self.plugin.sync_sources(force=force)
@@ -394,6 +406,109 @@ class TraktSyncV3SubscriptionTest(unittest.TestCase):
         self.plugin.subscribechain.exists.return_value = True
         self.assertEqual(["show:2"], self.sync_show()["processed"])
         self.plugin.subscribechain.add.assert_not_called()
+
+
+    def test_only_missing_seasons_are_checked_and_added(self):
+        for seasons in ([2], [6], [3, 4]):
+            with self.subTest(seasons=seasons):
+                self.store.data.clear()
+                self.plugin.subscribechain.reset_mock()
+                self.missing(*seasons)
+                self.assertEqual(["show:2"], self.sync_show()["processed"])
+                checks = self.plugin.subscribechain.exists.call_args_list
+                self.assertEqual(seasons, [call.kwargs["meta"].begin_season for call in checks])
+                self.assertEqual(seasons, self.added_seasons())
+                self.assertEqual(0, self.sync_show(force=True)["last_result"]["checked"])
+
+    def test_existing_season_does_not_block_other_missing_seasons(self):
+        self.missing(3, 4)
+        self.plugin.subscribechain.exists.side_effect = lambda meta, **kw: meta.begin_season == 3
+        self.assertEqual(["show:2"], self.sync_show()["processed"])
+        self.assertEqual([4], self.added_seasons())
+
+    def test_partial_retry_skips_previous_success_even_if_no_longer_active(self):
+        self.missing(3, 4, 5)
+        self.plugin.subscribechain.add.side_effect = [(42, ""), RuntimeError("failed"), (43, ""), (44, "")]
+        state = self.sync_show()
+        self.assertEqual(["show:2"], state["pending"])
+        self.assertEqual([4], state["pending_seasons"]["show:2"]["remaining"])
+        self.assertEqual(["show:2"], self.sync_show()["processed"])
+        self.assertEqual([3, 4, 5, 4], self.added_seasons())
+
+    def test_removal_discards_partial_progress(self):
+        self.missing(3, 4)
+        self.plugin.subscribechain.add.side_effect = [(42, ""), (None, "failed"), (43, ""), (44, "")]
+        self.sync_show()
+        self.plugin._fetch_all_pages.return_value = []
+        self.assertEqual({}, self.sync_show(force=True)["pending_seasons"])
+        self.plugin._fetch_all_pages.return_value = [_show_item()]
+        self.assertEqual(["show:2"], self.sync_show(force=True)["processed"])
+        self.assertEqual([3, 4, 3, 4], self.added_seasons())
+
+    def test_unknown_seasons_wait_for_metadata_instead_of_defaulting_to_first(self):
+        self.plugin.downloadchain.get_no_exists_info.return_value = (False, {})
+        self.assertEqual(["show:2"], self.sync_show()["pending"])
+        self.plugin.downloadchain.get_no_exists_info.return_value = (True, {})
+        self.assertEqual(["show:2"], self.sync_show()["processed"])
+        self.plugin.subscribechain.add.assert_not_called()
+
+    def test_old_processed_show_backfills_once_and_respects_completed_seasons(self):
+        self.store.data[self.plugin._sync_state_key] = {
+            "account_uuid": "account",
+            "sources": {"watchlist:show": {"processed": ["show:2", "show:3"]}},
+        }
+        self.store.data["history"] = {
+            "old": {"source_key": "watchlist:show:show:2", "action": "subscribe"},
+            "other": {"source_key": "custom_list:9:show:3", "action": "subscribe"},
+        }
+        self.plugin._fetch_all_pages.return_value = [_show_item(), _show_item(trakt_id=3)]
+        self.missing(1, 2, 3, 4)
+        self.module.list_subscription_history.side_effect = lambda filters, page: _Dummy(
+            total=int(filters["season"] == 2)
+        )
+        self.plugin.subscribechain.exists.side_effect = lambda meta, **kw: meta.begin_season == 3
+        self.assertEqual(["show:2", "show:3"], self.sync_show(force=True)["processed"])
+        self.assertEqual([4], self.added_seasons())
+        self.assertEqual(0, self.sync_show(force=True)["last_result"]["checked"])
+        self.plugin.downloadchain.get_no_exists_info.assert_called_once()
+
+    def test_failed_backfill_query_retries_without_adding_first_season(self):
+        self.store.data[self.plugin._sync_state_key] = {
+            "account_uuid": "account",
+            "sources": {"watchlist:show": {"processed": ["show:2"]}},
+        }
+        self.store.data["history"] = {
+            "old": {"source_key": "watchlist:show:show:2", "action": "subscribe"},
+        }
+        self.missing(1, 2)
+        self.module.list_subscription_history.side_effect = [RuntimeError("failed"), _Dummy(total=0)]
+        self.assertEqual(["show:2"], self.sync_show(force=True)["pending"])
+        self.plugin.subscribechain.add.assert_not_called()
+        self.assertEqual(["show:2"], self.sync_show()["processed"])
+        self.assertEqual([2], self.added_seasons())
+
+    def test_custom_list_only_processes_whole_show(self):
+        self.store.data[self.plugin._selected_lists_key] = [9]
+        self.store.data[self.plugin._account_key] = {"data": {"uuid": "account", "slug": "tester"}}
+        self.plugin._load_custom_list_catalog = Mock(return_value=([{"list_id": 9}], None, None))
+        self.plugin._fetch_all_pages.return_value = [
+            _show_item(),
+            {"type": "season", "season": {"number": 1, "ids": {"trakt": 3}}},
+            {"type": "episode", "episode": {"number": 2, "season": 1, "ids": {"trakt": 4}}},
+        ]
+        self.missing(3, 4)
+        self.plugin.sync_sources(force=True, only_list_id=9)
+        state = self.store.data[self.plugin._sync_state_key]["sources"]["custom_list:9"]
+        self.assertEqual(["show:2"], state["processed"])
+        self.assertEqual([3, 4], self.added_seasons())
+
+    def test_movie_still_uses_no_season(self):
+        self.plugin._media_type = "movie"
+        self.plugin._fetch_all_pages.return_value = [_movie_item()]
+        self.plugin.chain.recognize_media.return_value = _MediaInfo(101, "Movie")
+        self.plugin.downloadchain.get_no_exists_info.return_value = (False, {})
+        self.plugin.sync_sources()
+        self.assertEqual([None], self.added_seasons())
 
 
 class TraktSyncTest(unittest.TestCase):

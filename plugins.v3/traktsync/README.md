@@ -2,7 +2,7 @@
 
 TraktSync 将单一管理员 Trakt 账户的 Watchlist 和已选择的个人列表作为 MoviePilot 订阅来源，并提供榜单、个人数据、播出日历及安全写入 MCP 工具。
 
-当前 V3 版本为 `1.2.1`。管理员可以通过 MCP 修改 Trakt Watchlist、创建个人列表，以及添加或移除列表条目。
+当前 V3 版本为 `1.2.2`。管理员可以通过 MCP 修改 Trakt Watchlist、创建个人列表，以及添加或移除列表条目。
 
 V3 实现通过 `media_source` 与 `media_id` 传递 MoviePilot 媒体身份；旧版同步历史会在插件初始化时幂等迁移，无法确认来源的记录会保留不变。
 
