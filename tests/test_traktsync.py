@@ -198,7 +198,6 @@ def _load_plugin_module_with_stubs(version="v2"):
     _install_module(
         "app.sdk.queries",
         DownloadHistoryFilter=_Dummy, QueryPageRequest=_Dummy,
-        list_subscription_history=Mock(return_value=_Dummy(total=0)),
         get_subscription=namedtuple("SubscriptionSnapshot", ["id"]),
         list_download_history=Mock(), list_subscriptions=Mock(),
     )
@@ -348,7 +347,7 @@ def _calendar_movie_item(
 
 class TraktSyncV3SubscriptionTest(unittest.TestCase):
     def setUp(self):
-        module = self.module = _load_plugin_module("v3")
+        module = _load_plugin_module("v3")
         module.resolve_media_identity.return_value = (types.SimpleNamespace(value="tmdb"), "202")
         self.plugin = module.TraktSync()
         self.store = _Store().attach(self.plugin)
@@ -452,40 +451,32 @@ class TraktSyncV3SubscriptionTest(unittest.TestCase):
         self.assertEqual(["show:2"], self.sync_show()["processed"])
         self.plugin.subscribechain.add.assert_not_called()
 
-    def test_old_processed_show_backfills_once_and_respects_completed_seasons(self):
-        self.store.data[self.plugin._sync_state_key] = {
-            "account_uuid": "account",
-            "sources": {"watchlist:show": {"processed": ["show:2", "show:3"]}},
-        }
-        self.store.data["history"] = {
-            "old": {"source_key": "watchlist:show:show:2", "action": "subscribe"},
-            "other": {"source_key": "custom_list:9:show:3", "action": "subscribe"},
-        }
-        self.plugin._fetch_all_pages.return_value = [_show_item(), _show_item(trakt_id=3)]
-        self.missing(1, 2, 3, 4)
-        self.module.list_subscription_history.side_effect = lambda filters, page: _Dummy(
-            total=int(filters["season"] == 2)
-        )
-        self.plugin.subscribechain.exists.side_effect = lambda meta, **kw: meta.begin_season == 3
-        self.assertEqual(["show:2", "show:3"], self.sync_show(force=True)["processed"])
-        self.assertEqual([4], self.added_seasons())
-        self.assertEqual(0, self.sync_show(force=True)["last_result"]["checked"])
-        self.plugin.downloadchain.get_no_exists_info.assert_called_once()
-
-    def test_failed_backfill_query_retries_without_adding_first_season(self):
-        self.store.data[self.plugin._sync_state_key] = {
-            "account_uuid": "account",
-            "sources": {"watchlist:show": {"processed": ["show:2"]}},
-        }
+    def test_upgrade_keeps_processed_shows_even_on_force(self):
         self.store.data["history"] = {
             "old": {"source_key": "watchlist:show:show:2", "action": "subscribe"},
         }
-        self.missing(1, 2)
-        self.module.list_subscription_history.side_effect = [RuntimeError("failed"), _Dummy(total=0)]
-        self.assertEqual(["show:2"], self.sync_show(force=True)["pending"])
+        self.missing(2, 3)
+        for previous in (
+            {"processed": ["show:2"]},
+            {"pending": ["show:2"], "pending_seasons": {"show:2": {"backfill": True}}},
+        ):
+            self.store.data[self.plugin._sync_state_key] = {
+                "account_uuid": "account", "sources": {"watchlist:show": previous},
+            }
+            state = self.sync_show(force=True)
+            self.assertEqual(["show:2"], state["processed"])
+            self.assertEqual([], state["pending"])
+            self.assertEqual(0, state["last_result"]["checked"])
+        self.plugin.downloadchain.get_no_exists_info.assert_not_called()
         self.plugin.subscribechain.add.assert_not_called()
+
+    def test_upgrade_retries_real_pending_show(self):
+        self.store.data[self.plugin._sync_state_key] = {
+            "account_uuid": "account", "sources": {"watchlist:show": {"pending": ["show:2"]}},
+        }
+        self.missing(2, 3)
         self.assertEqual(["show:2"], self.sync_show()["processed"])
-        self.assertEqual([2], self.added_seasons())
+        self.assertEqual([2, 3], self.added_seasons())
 
     def test_custom_list_only_processes_whole_show(self):
         self.store.data[self.plugin._selected_lists_key] = [9]

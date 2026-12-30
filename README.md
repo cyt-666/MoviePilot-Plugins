@@ -17,7 +17,7 @@ V2 详见 [plugins.v2/moviepilotmcp/README.md](plugins.v2/moviepilotmcp/README.m
 
 ---
 
-### Trakt WatchList 同步 `v0.7.0`（V2）、V3 `1.2.2`
+### Trakt WatchList 同步 `v0.7.0`（V2）、V3 `1.2.3`
 
 Trakt 观看列表、自定义列表订阅同步、完整榜单、个人播出日历和 MCP 安全写入插件。
 

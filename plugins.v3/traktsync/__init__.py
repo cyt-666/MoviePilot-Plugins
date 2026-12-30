@@ -31,7 +31,6 @@ from app.sdk.queries import (
     DownloadHistoryFilter,
     QueryPageRequest,
     list_download_history,
-    list_subscription_history,
     list_subscriptions,
 )
 from app.schemas.event import DiscoverMediaSource, DiscoverSourceEventData
@@ -679,7 +678,7 @@ class TraktSync(_PluginBase):
     plugin_desc = "同步 Trakt Watchlist 和自定义列表，并提供 Trakt MCP 查询与安全写入"
     plugin_icon = "https://raw.githubusercontent.com/cyt-666/MoviePilot-Plugins/main/icons/trakt.png"
     plugin_author = "cyt-666"
-    plugin_version = "1.2.2"
+    plugin_version = "1.2.3"
     author_url = "https://github.com/cyt-666/MoviePilot-Plugins"
     plugin_config_prefix = "traktsync_"
     plugin_order = 3
@@ -4999,18 +4998,6 @@ class TraktSync(_PluginBase):
     def _subscription_exists(self, mediainfo, meta) -> bool:
         return bool(self.subscribechain.exists(mediainfo=mediainfo, meta=meta))
 
-    @staticmethod
-    def _season_completed(media_source, media_id, season: int) -> bool:
-        return list_subscription_history(
-            filters={
-                "media_source": media_source,
-                "media_id": media_id,
-                "media_types": (MediaType.TV,),
-                "season": season,
-            },
-            page=QueryPageRequest(page=1, count=1),
-        ).total > 0
-
     def _process_subscription_item(
         self,
         raw_item: dict,
@@ -5057,13 +5044,6 @@ class TraktSync(_PluginBase):
                 seasons = sorted(missing_seasons)
                 if "remaining" in progress:
                     seasons = [season for season in seasons if season in progress["remaining"]]
-                elif progress.get("backfill"):
-                    # 旧版整剧新增只处理了第一季。补查时也保留宿主已完成的其他季。
-                    seasons = [
-                        season for season in seasons
-                        if season != 1 and not self._season_completed(media_source, media_id, season)
-                    ]
-
             action = "exist"
             failed_seasons = []
             for season in seasons:
@@ -5126,8 +5106,11 @@ class TraktSync(_PluginBase):
                     current_signatures[stable_key] = signature
 
         original_processed = set(previous_state.get("processed") or [])
+        # 1.2.2 补查失败的旧条目原本已处理，不能作为新增订阅重试。
+        pending_progress = previous_state.get("pending_seasons", {})
+        original_processed.update(key for key, value in pending_progress.items() if value.get("backfill"))
         # 部分季成功时也会写历史，不能用该记录把仍在重试的整剧迁移为成功。
-        if previous_state.get("season_sync"):
+        if previous_state.get("pending"):
             bootstrap_signatures = None
         migrated = {
             stable_key
@@ -5137,28 +5120,12 @@ class TraktSync(_PluginBase):
         previous_processed = original_processed.union(migrated)
         current_keys = set(current)
         retained = previous_processed.intersection(current_keys)
-        # 每个来源只在升级后首次成功拉取时补查仍在列表且有新增记录的旧整剧。
-        backfill = set()
-        if not previous_state.get("season_sync") and original_processed and source != "watchlist:movie":
-            added = {
-                history.get("source_key")
-                for history in (self.get_data("history") or {}).values()
-                if isinstance(history, dict) and history.get("action") == "subscribe"
-            }
-            backfill = {
-                key for key in original_processed & current_keys
-                if key.startswith("show:") and f"{source}:{key}" in added
-            }
-            retained -= backfill
-
         candidates = current_keys.difference(retained)
         succeeded = set()
         failed = set()
         pending_seasons = {}
         for stable_key in sorted(candidates):
-            progress = dict(previous_state.get("pending_seasons", {}).get(stable_key, {}))
-            if stable_key in backfill:
-                progress["backfill"] = True
+            progress = dict(pending_progress.get(stable_key, {}))
             if self._process_subscription_item(current[stable_key], source, stable_key, progress):
                 succeeded.add(stable_key)
             else:
@@ -5171,7 +5138,6 @@ class TraktSync(_PluginBase):
             "activity_at": activity_at,
             "processed": sorted(processed),
             "pending": sorted(failed),
-            "season_sync": True,
             "pending_seasons": pending_seasons,
             "last_sync_at": self._now_iso(),
             "last_result": {
